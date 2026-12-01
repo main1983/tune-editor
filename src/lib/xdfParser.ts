@@ -163,6 +163,16 @@ function parseAddress(addrStr: string | null): number | null {
     return parseInt(addrStr, addrStr.startsWith('0x') || addrStr.startsWith('0X') ? 16 : 16);
 }
 
+function normalizeUniqueId(id: string | null): string | null {
+    if (!id) return null;
+    const trimmed = id.trim();
+    if (!trimmed) return null;
+    if (/^0x[0-9a-f]+$/i.test(trimmed)) {
+        return `0x${parseInt(trimmed, 16).toString(16)}`;
+    }
+    return trimmed.toLowerCase();
+}
+
 // --- Axis parsing ---
 
 interface ParsedAxis {
@@ -197,64 +207,77 @@ function parseAxisLabels(axisEl: Element): string[] | undefined {
     return labels.length > 0 ? labels : undefined;
 }
 
-function parseAxisElement(axisEl: Element): ParsedAxis | null {
+function parseAxisElement(axisEl: Element, resolveLinkedTable?: (linkObjId: string) => ParsedAxis | null): ParsedAxis | null {
     const embed = axisEl.querySelector('EMBEDDEDDATA') || axisEl.querySelector('embeddedData');
     const indexCountEl = axisEl.querySelector('indexcount');
     const points = parseInt(indexCountEl?.textContent || '1', 10);
     const labels = parseAxisLabels(axisEl);
-
-    // No embedded data or no address/typeflags → non-embedded axis
-    if (!embed || (!embed.getAttribute('mmedaddress') && !embed.getAttribute('mmedtypeflags'))) {
-        return {
-            address: 0,
-            dataType: 'UWORD',
-            cols: points,
-            rows: 1,
-            unit: '',
-            factor: 1,
-            offset: 0,
-            min: 0,
-            max: 0,
-            embedded: false,
-            points,
-            labels
-        };
-    }
-
-    const address = parseAddress(embed.getAttribute('mmedaddress')) ?? 0;
-
-    // 0xFFFFFFFF is a sentinel for "no address" (e.g., DSG y-axis placeholders)
-    if (address === 0xFFFFFFFF) {
-        return {
-            address: 0,
-            dataType: 'UWORD',
-            cols: points,
-            rows: 1,
-            unit: '',
-            factor: 1,
-            offset: 0,
-            min: 0,
-            max: 0,
-            embedded: false,
-            points,
-            labels
-        };
-    }
-
-    const sizeBits = parseInt(embed.getAttribute('mmedelementsizebits') || '16', 10);
-    const typeFlags = parseInt(embed.getAttribute('mmedtypeflags') || '0', 16);
-    const cols = parseInt(embed.getAttribute('mmedcolcount') || '1', 10);
-    const rows = parseInt(embed.getAttribute('mmedrowcount') || '1', 10);
-
     const mathEl = axisEl.querySelector('MATH');
+    const unit = axisEl.querySelector('units')?.textContent || '';
+    const minText = axisEl.querySelector('min')?.textContent ?? null;
+    const maxText = axisEl.querySelector('max')?.textContent ?? null;
+
+    const rawAddress = embed ? parseAddress(embed.getAttribute('mmedaddress')) : null;
+    const hasDirectAddress = rawAddress !== null && rawAddress !== 0xFFFFFFFF;
+
+    // Resolve TunerPro cross-table axis links (<embedinfo type="3" linkobjid="..." />)
+    if (!hasDirectAddress) {
+        const embedInfoEl = axisEl.querySelector('embedinfo, EMBEDINFO');
+        const embedType = embedInfoEl?.getAttribute('type');
+        const linkObjId = embedInfoEl?.getAttribute('linkobjid');
+        if (embedType === '3' && linkObjId && resolveLinkedTable) {
+            const linked = resolveLinkedTable(linkObjId);
+            if (linked && linked.embedded) {
+                const axisMath = mathEl ? parseMathEquation(mathEl.getAttribute('equation') || 'X') : null;
+                const linkedHasMath = linked.factor !== 1 || linked.offset !== 0 || !!linked.formula;
+                const useAxisMath = !linkedHasMath && axisMath && (axisMath.factor !== 1 || axisMath.offset !== 0 || !!axisMath.formula);
+                return {
+                    address: linked.address,
+                    dataType: linked.dataType,
+                    cols: linked.cols,
+                    rows: linked.rows,
+                    unit: unit || linked.unit,
+                    factor: useAxisMath ? axisMath.factor : linked.factor,
+                    offset: useAxisMath ? axisMath.offset : linked.offset,
+                    formula: useAxisMath ? axisMath.formula : linked.formula,
+                    min: minText !== null ? parseFloat(minText) : linked.min,
+                    max: maxText !== null ? parseFloat(maxText) : linked.max,
+                    embedded: true,
+                    points: indexCountEl ? points : Math.max(linked.cols, linked.rows),
+                    labels: labels ?? linked.labels,
+                };
+            }
+        }
+
+        return {
+            address: 0,
+            dataType: 'UWORD',
+            cols: points,
+            rows: 1,
+            unit,
+            factor: 1,
+            offset: 0,
+            min: 0,
+            max: 0,
+            embedded: false,
+            points,
+            labels
+        };
+    }
+
+    const address = rawAddress;
+    const sizeBits = parseInt(embed!.getAttribute('mmedelementsizebits') || '16', 10);
+    const typeFlags = parseInt(embed!.getAttribute('mmedtypeflags') || '0', 16);
+    const cols = parseInt(embed!.getAttribute('mmedcolcount') || '1', 10);
+    const rows = parseInt(embed!.getAttribute('mmedrowcount') || '1', 10);
+
     const {factor, offset, formula} = mathEl ? parseMathEquation(mathEl.getAttribute('equation') || 'X') : {
         factor: 1,
         offset: 0
     };
 
-    const unit = axisEl.querySelector('units')?.textContent || '';
-    const min = parseFloat(axisEl.querySelector('min')?.textContent || '0');
-    const max = parseFloat(axisEl.querySelector('max')?.textContent || '0');
+    const min = parseFloat(minText || '0');
+    const max = parseFloat(maxText || '0');
 
     return {
         address,
@@ -274,10 +297,19 @@ export class XDFParser {
     private bigEndian = false;
     private title = '';
     private categoryMap: Map<number, string> = new Map();
+    private tableByUniqueId: Map<string, Element> = new Map();
 
     parseXDFString(text: string): void {
         const parser = new DOMParser();
         this.xmlDoc = parser.parseFromString(text, 'text/xml');
+
+        // Index all XDFTABLE elements by uniqueid so forward/backward <embedinfo> links resolve
+        this.tableByUniqueId.clear();
+        for (const element of Array.from(this.xmlDoc.documentElement?.children || [])) {
+            if (element.tagName.toUpperCase() !== 'XDFTABLE') continue;
+            const uid = normalizeUniqueId(element.getAttribute('uniqueid'));
+            if (uid) this.tableByUniqueId.set(uid, element);
+        }
 
         const header = this.xmlDoc.querySelector('XDFHEADER');
         if (!header) return;
@@ -371,6 +403,22 @@ export class XDFParser {
         return cats;
     }
 
+    private resolveLinkedAxis(linkObjId: string, visited: Set<string> = new Set()): ParsedAxis | null {
+        const key = normalizeUniqueId(linkObjId);
+        if (!key || visited.has(key)) return null;
+        visited.add(key);
+
+        const targetTable = this.tableByUniqueId.get(key);
+        if (!targetTable) return null;
+
+        for (const axisEl of targetTable.querySelectorAll(':scope > XDFAXIS')) {
+            if (axisEl.getAttribute('id') === 'z') {
+                return parseAxisElement(axisEl, (nestedId) => this.resolveLinkedAxis(nestedId, visited));
+            }
+        }
+        return null;
+    }
+
     private parseTable(element: Element): IDefinitionParameter | null {
         // Table flags: bit 5 (0x20) = COLUMN_DIR
         const flags = parseInt(element.getAttribute('flags') || '0', 16);
@@ -401,7 +449,7 @@ export class XDFParser {
 
         for (const axisEl of element.querySelectorAll(':scope > XDFAXIS')) {
             const id = axisEl.getAttribute('id');
-            const data = parseAxisElement(axisEl);
+            const data = parseAxisElement(axisEl, (linkObjId) => this.resolveLinkedAxis(linkObjId));
             if (!data) continue;
             if (id === 'x') xAxisData = data;
             else if (id === 'y') yAxisData = data;
@@ -455,6 +503,7 @@ export class XDFParser {
             };
             if (xAxisData.factor !== 1) axis.factor = xAxisData.factor;
             if (xAxisData.offset !== 0) axis.offset = xAxisData.offset;
+            if (xAxisData.formula) axis.formula = xAxisData.formula;
             if (xAxisData.labels) axis.labels = xAxisData.labels;
             param.xAxis = axis;
         } else if (xAxisData && !xAxisData.embedded && type !== 'VALUE') {
@@ -476,6 +525,7 @@ export class XDFParser {
             };
             if (yAxisData.factor !== 1) axis.factor = yAxisData.factor;
             if (yAxisData.offset !== 0) axis.offset = yAxisData.offset;
+            if (yAxisData.formula) axis.formula = yAxisData.formula;
             if (yAxisData.labels) axis.labels = yAxisData.labels;
             param.yAxis = axis;
         } else if (yAxisData && !yAxisData.embedded && type === 'MAP') {
